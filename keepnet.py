@@ -1,0 +1,1796 @@
+#!/usr/bin/env python3
+"""Dr.COM eportal 校园网自动保活工具（Windows，单文件）。
+
+掉线时自动用保存的账号密码重新认证；密码用 Windows DPAPI 加密保存，仅当前 Windows 用户可解密。
+子命令：gui 图形配置页面 / setup 命令行配置 / status 状态 / login 手动登录 / watch 后台监控 / install 安装入口。
+"""
+import argparse
+import base64
+import ctypes
+import getpass
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from ctypes import wintypes
+from logging.handlers import RotatingFileHandler
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+LOG_PATH = os.path.join(APP_DIR, "keeper.log")
+INSTALL_DIR = os.path.join(os.path.expanduser("~"), "campus-net-keeper")
+
+DEFAULT_PORTAL = "10.1.1.1"
+EPORTAL_PORT = 801
+DEFAULT_INTERVAL = 5      # 两次检查之间的间隔（秒）
+PROBE_TIMEOUT = 3.0       # 外网探测单次超时（秒）
+STALE_LIMIT = 2           # 连续几次“门户在线但外网不通”后触发重新登录
+JS_VERSION = "4.1.3"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+MUTEX_NAME = "Local\\CampusNetKeeperWatch"
+STARTUP_LNK_NAME = "CampusNetKeeper.lnk"
+DESKTOP_LNK_NAME = "校园网自动重连.lnk"
+
+log = logging.getLogger("keepnet")
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+# ---------------------------------------------------------------- DPAPI
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+_crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+_crypt32.CryptProtectData.argtypes = [
+    ctypes.POINTER(_DATA_BLOB), wintypes.LPCWSTR, ctypes.POINTER(_DATA_BLOB),
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DATA_BLOB),
+]
+_crypt32.CryptProtectData.restype = wintypes.BOOL
+_crypt32.CryptUnprotectData.argtypes = [
+    ctypes.POINTER(_DATA_BLOB), ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(_DATA_BLOB),
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DATA_BLOB),
+]
+_crypt32.CryptUnprotectData.restype = wintypes.BOOL
+_kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+_kernel32.LocalFree.restype = ctypes.c_void_p
+
+
+def _dpapi(data, protect):
+    buf = ctypes.create_string_buffer(data, len(data))
+    blob_in = _DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    blob_out = _DATA_BLOB()
+    fn = _crypt32.CryptProtectData if protect else _crypt32.CryptUnprotectData
+    if not fn(ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        _kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+
+
+# ---------------------------------------------------------------- config
+
+def _safe_port(value, default=EPORTAL_PORT):
+    try:
+        port = int(value)
+        return port if 1 <= port <= 65535 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_portal_input(text):
+    """把 '10.1.1.1' / '10.1.1.1:8080' / 'http://10.1.1.1:8080/eportal/' 解析为 (host, port)。"""
+    s = (text or "").strip()
+    if not s:
+        return DEFAULT_PORTAL, EPORTAL_PORT
+    if "://" not in s:
+        s = "http://" + s
+    try:
+        parts = urllib.parse.urlsplit(s)
+        host = parts.hostname or DEFAULT_PORTAL
+        port = parts.port or EPORTAL_PORT
+    except ValueError:
+        return s, EPORTAL_PORT
+    return host, _safe_port(port, EPORTAL_PORT)
+
+
+def format_portal(host, port):
+    port = _safe_port(port, EPORTAL_PORT)
+    return "%s:%d" % (host, port) if port != EPORTAL_PORT else host
+
+
+def load_config(require_password=True):
+    if not os.path.exists(CONFIG_PATH):
+        return None
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    cfg = {
+        "portal_host": raw.get("portal_host") or DEFAULT_PORTAL,
+        "portal_port": _safe_port(raw.get("portal_port"), EPORTAL_PORT),
+        "username": raw.get("username", ""),
+        "check_interval": max(2, int(raw.get("check_interval", DEFAULT_INTERVAL))),
+        "password": "",
+    }
+    token = raw.get("password_dpapi")
+    if token:
+        try:
+            cfg["password"] = _dpapi(base64.b64decode(token), False).decode("utf-8")
+        except Exception as e:
+            if require_password:
+                raise RuntimeError(
+                    "无法解密 config.json 中保存的密码（可能不是在当前 Windows 用户下生成的）：%s" % e
+                )
+    return cfg
+
+
+def save_config(cfg):
+    data = {
+        "portal_host": cfg["portal_host"],
+        "portal_port": _safe_port(cfg.get("portal_port"), EPORTAL_PORT),
+        "username": cfg["username"],
+        "password_dpapi": base64.b64encode(_dpapi(cfg["password"].encode("utf-8"), True)).decode("ascii"),
+        "check_interval": cfg.get("check_interval", DEFAULT_INTERVAL),
+    }
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def _config_mtime():
+    try:
+        return os.path.getmtime(CONFIG_PATH)
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------- Windows helpers
+
+def pythonw_path():
+    exe = os.path.abspath(sys.executable)
+    if os.path.basename(exe).lower() == "python.exe":
+        cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(cand):
+            return cand
+    return exe
+
+
+def _shell_folder(csidl):
+    buf = ctypes.create_unicode_buffer(260)
+    ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf)
+    return buf.value
+
+
+def desktop_dir():
+    return _shell_folder(0x10)
+
+
+def startup_dir():
+    return _shell_folder(0x07)
+
+
+def startup_lnk_path():
+    return os.path.join(startup_dir(), STARTUP_LNK_NAME)
+
+
+def desktop_lnk_path():
+    return os.path.join(desktop_dir(), DESKTOP_LNK_NAME)
+
+
+def autostart_enabled():
+    return os.path.exists(startup_lnk_path())
+
+
+def _ps_quote(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def _run_ps(script):
+    enc = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc],
+        capture_output=True, text=True, timeout=40, creationflags=flags,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "PowerShell 执行失败").strip())
+    return proc.stdout.strip()
+
+
+
+ICON_B64 = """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"""
+
+def ensure_icon(install_dir=None):
+    d = install_dir or APP_DIR
+    path = os.path.join(d, "icon.ico")
+    try:
+        data = base64.b64decode(ICON_B64)
+        if not os.path.exists(path) or open(path, "rb").read() != data:
+            with open(path, "wb") as f:
+                f.write(data)
+    except Exception:
+        pass
+    return path
+
+def create_shortcut(lnk_path, target, arguments, workdir, description, icon_path=None):
+    script = "\n".join([
+        "$ws = New-Object -ComObject WScript.Shell",
+        "$sc = $ws.CreateShortcut(%s)" % _ps_quote(lnk_path),
+        "$sc.TargetPath = %s" % _ps_quote(target),
+        "$sc.Arguments = %s" % _ps_quote(arguments),
+        "$sc.WorkingDirectory = %s" % _ps_quote(workdir),
+        "$sc.WindowStyle = 7",
+        "$sc.Description = %s" % _ps_quote(description),
+        ("$sc.IconLocation = %s" % _ps_quote(icon_path + ",0")) if icon_path else "",
+        "$sc.Save()",
+    ])
+    _run_ps(script)
+
+
+def create_startup_shortcut(install_dir=None):
+    d = install_dir or APP_DIR
+    script = os.path.join(d, "keepnet.py")
+    create_shortcut(startup_lnk_path(), pythonw_path(), '"%s" watch' % script, d, "Dr.COM 校园网自动重连（后台监控）", ensure_icon(d))
+
+
+def create_desktop_shortcut(install_dir=None):
+    d = install_dir or APP_DIR
+    script = os.path.join(d, "keepnet.py")
+    create_shortcut(desktop_lnk_path(), pythonw_path(), '"%s" gui' % script, d, "填写校园网账号密码、查看运行状态", ensure_icon(d))
+
+
+def watcher_running():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenMutexW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    handle = k32.OpenMutexW(0x00100000, False, MUTEX_NAME)
+    if handle:
+        k32.CloseHandle(handle)
+        return True
+    return False
+
+
+def start_watcher(script_path=None, workdir=None):
+    script = script_path or os.path.abspath(__file__)
+    cwd = workdir or os.path.dirname(script)
+    flags = (
+        getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
+    subprocess.Popen(
+        [pythonw_path(), script, "watch"], cwd=cwd, creationflags=flags,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    for _ in range(24):
+        time.sleep(0.25)
+        if watcher_running():
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- HTTP / portal
+
+def http_get(url, timeout=6.0):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    with _opener.open(req, timeout=timeout) as resp:
+        return resp.status, resp.read()
+
+
+def parse_jsonp(text):
+    s = text.strip()
+    m = re.match(r"^[A-Za-z_$][\w$]*\s*\((.*)\)\s*;?\s*$", s, re.S)
+    if m:
+        s = m.group(1)
+    try:
+        return json.loads(s)
+    except (ValueError, TypeError):
+        return None
+
+
+def local_ip(portal_host):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((portal_host, 80))
+        return s.getsockname()[0]
+    except OSError:
+        return ""
+    finally:
+        s.close()
+
+
+def portal_status(portal_host, timeout=4.0):
+    """返回 1=在线, 0=未登录, None=门户不可达。"""
+    url = "http://%s/drcom/chkstatus?callback=dr1002&v=%d" % (portal_host, random.randint(500, 9999))
+    try:
+        _, body = http_get(url, timeout)
+    except Exception:
+        return None
+    data = parse_jsonp(body.decode("gbk", "replace"))
+    if not isinstance(data, dict):
+        return None
+    try:
+        return int(data.get("result", 0))
+    except (TypeError, ValueError):
+        return None
+
+
+def internet_ok(timeout=PROBE_TIMEOUT):
+    checks = (
+        ("http://connectivitycheck.gstatic.com/generate_204", 204, None),
+        ("http://www.msftconnecttest.com/connecttest.txt", 200, b"Microsoft Connect Test"),
+    )
+    for url, expect_status, marker in checks:
+        try:
+            status, body = http_get(url, timeout)
+        except Exception:
+            continue
+        if status == expect_status and (marker is None or marker in body):
+            return True
+    return False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_noredirect_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+_PROBE_HOST_WORDS = (
+    "baidu.com", "miui.com", "msftconnecttest.com", "msftncsi.com",
+    "gstatic.com", "apple.com", "firefox.com", "google.com",
+)
+
+_DETECT_PROBES = (
+    ("http://www.baidu.com/", "baidu"),
+    ("http://connect.rom.miui.com/generate_204", "204"),
+    ("http://www.msftconnecttest.com/connecttest.txt", "msft"),
+    ("http://connectivitycheck.gstatic.com/generate_204", "204"),
+    ("http://captive.apple.com/hotspot-detect.html", "apple"),
+)
+
+
+def _probe_is_normal(url, status, body):
+    """True 表示请求直接到达了目标站点（没有被认证门户劫持）。"""
+    if status == 204 and "generate_204" in url:
+        return True
+    head = body[:4096]
+    if "msftconnecttest" in url:
+        return status == 200 and b"Microsoft Connect Test" in head
+    if "captive.apple.com" in url:
+        return status == 200 and b"Success" in head
+    if "baidu.com" in url:
+        return status == 200 and b"baidu" in head.lower()
+    return False
+
+
+def _looks_like_portal_host(host):
+    if not host:
+        return False
+    low = host.lower()
+    return not any(word in low for word in _PROBE_HOST_WORDS)
+
+
+def _find_redirect_target(body_text):
+    patterns = (
+        r"location\.href\s*=\s*['\"]([^'\"]+)['\"]",
+        r"location\.replace\(\s*['\"]([^'\"]+)['\"]",
+        r"window\.location(?:\.href)?\s*=\s*['\"]([^'\"]+)['\"]",
+        r"http-equiv\s*=\s*['\"]?refresh['\"]?[^>]*content\s*=\s*['\"][^'\"]*url=([^'\"\s;>]+)",
+        r"(https?://[^'\"\s<>]+(?:eportal|a79\.htm|drcom|eportal\.php)[^'\"\s<>]*)",
+    )
+    for pat in patterns:
+        m = re.search(pat, body_text, re.I)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _gateway_dns_candidates():
+    """列出默认网关与 DNS 服务器的 IPv4 地址（在线时兜底扫描 Dr.COM 门户用）。"""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        raw = subprocess.run(["ipconfig", "/all"], capture_output=True, timeout=8, creationflags=flags).stdout
+        text = raw.decode("mbcs", "replace")
+    except Exception:
+        return []
+    cands = []
+    for line in text.splitlines():
+        low = line.lower()
+        is_gw = ("默认网关" in line) or ("default gateway" in low)
+        is_dns = ("dns" in low and ("服务器" in line or "server" in low))
+        if not (is_gw or is_dns):
+            continue
+        for ip in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", line):
+            if ip.startswith("0.") or ip == "255.255.255.255" or ip in cands:
+                continue
+            cands.append(ip)
+    return cands[:8]
+
+
+def _host_serves_drcom_portal(host, timeout=2.5):
+    try:
+        _, body = http_get("http://%s/" % host, timeout)
+    except Exception:
+        return False
+    head = body[:8192].lower()
+    return b"dr.com" in head or b"eportal" in head or b"drcom" in head
+
+
+def detect_portal(timeout=3.0):
+    """自动探测认证门户地址。
+
+    优先在未认证/掉线时工作：HTTP 请求会被校园门户劫持并跳转到登录页。
+    在线时退而扫描默认网关/DNS 上是否运行着 Dr.COM 门户。
+    返回 (host, port, detail)：成功时 detail 为来源说明；失败时 host 为 None，detail 为原因。
+    """
+    for url, _kind in _DETECT_PROBES:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+        target = None
+        source = ""
+        try:
+            with _noredirect_opener.open(req, timeout=timeout) as resp:
+                status = resp.status
+                body = resp.read(8192)
+            if _probe_is_normal(url, status, body):
+                continue
+            target = _find_redirect_target(body.decode("utf-8", "replace"))
+            source = "认证页跳转"
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                target = e.headers.get("Location")
+                source = "HTTP %d 跳转" % e.code
+            if not target:
+                continue
+        except Exception:
+            continue
+        if not target:
+            continue
+        target = urllib.parse.urljoin(url, target.strip())
+        host, port = parse_portal_input(target)
+        if _looks_like_portal_host(host):
+            return host, port, "%s（%s）" % (source, target[:120])
+    if internet_ok(timeout=min(timeout, 3.0)):
+        for host in _gateway_dns_candidates():
+            if _host_serves_drcom_portal(host):
+                return host, EPORTAL_PORT, "同网段网关/DNS 上的 Dr.COM 门户"
+        return None, None, "当前网络正常在线，没有可跟随的认证跳转；请在掉线/弹出登录页时再点“自动探测”，或手动填写认证门户地址。"
+    return None, None, "未能探测到认证门户，请手动填写（浏览器弹出登录页时地址栏里的 IP 或域名）。"
+
+
+def login_user_account(username):
+    # 门户前端在 login_method=1 时会给账号拼上 ",0," 前缀（PC 终端）
+    if username.startswith(","):
+        return username
+    return ",0," + username
+
+
+def do_login(cfg):
+    portal = cfg["portal_host"]
+    port = _safe_port(cfg.get("portal_port"), EPORTAL_PORT)
+    ip = local_ip(portal)
+    if not ip:
+        log.warning("未获取到本机 IP（网卡可能未连接），跳过本次登录")
+        return False, "无本机 IP"
+    params = [
+        ("callback", "dr1003"),
+        ("login_method", "1"),
+        ("user_account", login_user_account(cfg["username"])),
+        ("user_password", cfg["password"]),
+        ("wlan_user_ip", ip),
+        ("wlan_user_ipv6", ""),
+        ("wlan_user_mac", "000000000000"),
+        ("wlan_ac_ip", ""),
+        ("wlan_ac_name", ""),
+        ("jsVersion", JS_VERSION),
+        ("terminal_type", "1"),
+        ("lang", "zh-cn"),
+        ("v", str(random.randint(500, 10499))),
+        ("lang", "zh"),
+    ]
+    url = "http://%s:%d/eportal/portal/login?%s" % (portal, port, urllib.parse.urlencode(params))
+    log.info("尝试自动登录（账号 %s）", cfg["username"])
+    try:
+        _, body = http_get(url, 10.0)
+    except Exception as e:
+        log.warning("登录请求发送失败：%s", e)
+        return False, "请求失败: %s" % e
+    data = parse_jsonp(body.decode("utf-8", "replace"))
+    if not isinstance(data, dict):
+        log.warning("登录响应无法解析：%r", body[:200])
+        return False, "响应无法解析"
+    result = data.get("result")
+    msg = str(data.get("msg") or data.get("message") or "")
+    if result in (1, "1", "ok"):
+        log.info("登录接口返回成功：%s", msg or "OK")
+        return True, msg
+    log.warning("登录接口返回失败：result=%r ret_code=%r msg=%s", result, data.get("ret_code"), msg)
+    return False, msg or ("result=%s" % result)
+
+
+# ---------------------------------------------------------------- watch
+
+def setup_logging(to_console):
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
+    handlers = [RotatingFileHandler(LOG_PATH, maxBytes=512 * 1024, backupCount=2, encoding="utf-8")]
+    if to_console:
+        handlers.append(logging.StreamHandler())
+    for h in handlers:
+        h.setFormatter(fmt)
+    log.handlers[:] = handlers
+    log.setLevel(logging.INFO)
+    log.propagate = False
+
+
+def acquire_single_instance():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    handle = k32.CreateMutexW(None, False, MUTEX_NAME)
+    if not handle or ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        return None
+    return handle
+
+
+def watch_loop(cfg, interval, once=False, reload_interval=True):
+    fail_count = 0
+    stale_count = 0
+    next_attempt = 0.0
+    cfg_mtime = _config_mtime()
+    log.info("开始监控（账号 %s，门户 %s，每 %d 秒检查一次）", cfg["username"], cfg["portal_host"], interval)
+    while True:
+        try:
+            m = _config_mtime()
+            if m is not None and m != cfg_mtime:
+                cfg_mtime = m
+                try:
+                    fresh = load_config()
+                    if fresh and fresh["username"] and fresh["password"]:
+                        cfg.update(fresh)
+                        if reload_interval:
+                            interval = fresh["check_interval"]
+                        log.info("检测到配置已更新，已重新加载（账号 %s，门户 %s）", cfg["username"], cfg["portal_host"])
+                    else:
+                        log.warning("检测到配置已更新，但内容不完整，继续使用旧配置")
+                except Exception as e:
+                    log.warning("检测到配置已更新，但重新加载失败：%s", e)
+            if internet_ok():
+                if fail_count or stale_count:
+                    log.info("外网连通正常")
+                fail_count = 0
+                stale_count = 0
+                next_attempt = 0.0
+            else:
+                st = portal_status(cfg["portal_host"])
+                offline = st != 1
+                if offline:
+                    stale_count = 0
+                    trigger = True
+                    reason = "认证已掉线" if st == 0 else "认证门户不可达"
+                else:
+                    stale_count += 1
+                    trigger = stale_count >= STALE_LIMIT
+                    reason = "门户显示在线但外网不通"
+                if trigger and time.time() >= next_attempt:
+                    if stale_count >= STALE_LIMIT:
+                        log.warning("门户显示在线但外网持续不通（连续 %d 次），尝试重新登录", stale_count)
+                    else:
+                        log.info("检测到%s，准备自动登录", reason)
+                    ok, msg = do_login(cfg)
+                    time.sleep(2)
+                    if internet_ok():
+                        log.info("自动登录成功，网络已恢复")
+                        fail_count = 0
+                        stale_count = 0
+                        next_attempt = 0.0
+                    elif ok and portal_status(cfg["portal_host"]) == 1:
+                        log.warning("认证接口返回成功但外网仍不通（可能上游故障），稍后复查")
+                        stale_count = 0
+                        next_attempt = time.time() + 30
+                    else:
+                        fail_count += 1
+                        delay = min(30 * (2 ** (fail_count - 1)), 300)
+                        next_attempt = time.time() + delay
+                        stale_count = 0
+                        if ok:
+                            log.warning("认证接口返回成功但复核时外网仍未恢复，%d 秒后重试", delay)
+                        elif fail_count >= 3:
+                            log.error(
+                                "自动登录连续失败 %d 次（%s）；%d 秒后再试。"
+                                "请检查密码是否已修改、账号是否被锁定，或账号在其他设备登录超限",
+                                fail_count, msg, delay,
+                            )
+                        else:
+                            log.warning("自动登录未成功（%s），%d 秒后重试", msg, delay)
+        except Exception as e:
+            log.exception("监控循环出现异常：%s", e)
+        if once:
+            break
+        time.sleep(interval)
+
+
+# ---------------------------------------------------------------- CLI commands
+
+def cmd_setup(args):
+    cfg = load_config(require_password=False) or {}
+    default_user = args.username or cfg.get("username", "")
+    hint = " [%s]" % default_user if default_user else ""
+    try:
+        user = input("校园网账号（即登录页填的账号）%s: " % hint).strip() or default_user
+        if not user:
+            print("未填写账号，已取消。")
+            return 1
+        pw = getpass.getpass("校园网密码（输入时不显示，回车确认）: ")
+    except (EOFError, KeyboardInterrupt):
+        print("\n已取消。")
+        return 1
+    if not pw:
+        print("未填写密码，已取消。")
+        return 1
+    cfg["username"] = user
+    cfg["password"] = pw
+    if args.portal:
+        cfg["portal_host"], cfg["portal_port"] = parse_portal_input(args.portal)
+    else:
+        cfg.setdefault("portal_host", DEFAULT_PORTAL)
+        cfg.setdefault("portal_port", EPORTAL_PORT)
+    cfg.setdefault("check_interval", DEFAULT_INTERVAL)
+    try:
+        raw_pw = pw.encode("utf-8")
+        if _dpapi(_dpapi(raw_pw, True), False) != raw_pw:
+            raise RuntimeError("加解密自检失败")
+    except Exception as e:
+        print("DPAPI 加密自检失败：%s" % e)
+        return 1
+    save_config(cfg)
+    try:
+        os.chmod(CONFIG_PATH, 0o600)
+    except OSError:
+        pass
+    print("已保存到 %s" % CONFIG_PATH)
+    print("账号：%s（密码已用 Windows DPAPI 加密，仅当前 Windows 用户可解密）" % user)
+    return 0
+
+
+def cmd_status(args):
+    cfg = load_config(require_password=False)
+    if not cfg:
+        print("尚未配置，请先运行 setup 或 gui。")
+        return 1
+    portal = cfg["portal_host"]
+    ip = local_ip(portal)
+    st = portal_status(portal)
+    net = internet_ok()
+    print("本机 IP（通往门户的网卡）：%s" % (ip or "无"))
+    print("认证门户 %s：%s" % (format_portal(portal, cfg.get("portal_port")), {1: "在线", 0: "未登录/已掉线", None: "不可达"}[st]))
+    print("外网连通性：%s" % ("正常" if net else "不通"))
+    print("后台监控：%s" % ("运行中" if watcher_running() else "未运行"))
+    print("已保存账号：%s" % (cfg["username"] or "（未填写）"))
+    print("已保存密码：%s" % ("已保存且可解密" if cfg["password"] else "未保存"))
+    return 0 if net else 2
+
+
+def cmd_login(args):
+    cfg = load_config()
+    if not cfg:
+        print("尚未配置，请先运行 setup 或 gui。")
+        return 1
+    ok, msg = do_login(cfg)
+    print(("登录成功" if ok else "登录失败") + ("：%s" % msg if msg else ""))
+    time.sleep(2)
+    net = internet_ok()
+    print("外网连通性：%s" % ("正常" if net else "不通"))
+    return 0 if ok and net else 2
+
+
+def cmd_detect(args):
+    host, port, detail = detect_portal()
+    if host:
+        print("探测到认证门户：%s" % format_portal(host, port))
+        print("来源：%s" % detail)
+        return 0
+    print("未探测到认证门户：%s" % detail)
+    return 1
+
+
+def cmd_watch(args):
+    mutex = acquire_single_instance()
+    if mutex is None:
+        return 0  # 已有实例在运行
+    setup_logging(to_console=sys.stderr is not None and sys.stderr.isatty())
+    try:
+        cfg = load_config()
+    except Exception as e:
+        log.error("读取配置失败：%s", e)
+        return 1
+    if not cfg or not cfg["username"] or not cfg["password"]:
+        log.error("尚未完成配置（缺少账号或密码），请先运行 setup 或在配置页面填写")
+        return 1
+    interval = args.interval or cfg["check_interval"]
+    try:
+        watch_loop(cfg, interval, once=args.once, reload_interval=args.interval is None)
+    except KeyboardInterrupt:
+        log.info("已停止监控")
+    return 0
+
+
+def cmd_install(args):
+    target = INSTALL_DIR
+    installed_script = os.path.join(target, "keepnet.py")
+    here = os.path.abspath(APP_DIR)
+    if os.path.normcase(here) != os.path.normcase(os.path.abspath(target)):
+        os.makedirs(target, exist_ok=True)
+        shutil.copyfile(os.path.abspath(__file__), installed_script)
+        print("已复制程序到 %s" % target)
+        argv = [sys.executable, installed_script, "install"]
+        if args.no_gui:
+            argv.append("--no-gui")
+        return subprocess.call(argv, cwd=target)
+    create_startup_shortcut(target)
+    create_desktop_shortcut(target)
+    print("已创建开机自启：%s" % startup_lnk_path())
+    print("已创建桌面入口：%s" % desktop_lnk_path())
+    try:
+        cfg = load_config(require_password=False)
+    except Exception as e:
+        cfg = None
+        print("读取配置失败：%s" % e)
+    if cfg and cfg.get("username") and cfg.get("password"):
+        if watcher_running():
+            print("后台监控已在运行")
+        else:
+            print("后台监控已启动" if start_watcher() else "后台监控启动失败，请查看日志")
+    else:
+        print("尚未填写账号密码，请在打开的配置页面中填写并保存")
+    if not args.no_gui:
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(
+            [pythonw_path(), installed_script, "gui"], cwd=target, creationflags=flags,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    return 0
+
+
+# ---------------------------------------------------------------- GUI
+
+def cmd_gui(args):
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+    except Exception as e:
+        print("无法加载图形界面（tkinter）：%s" % e)
+        return 1
+
+    BG = "#f5f6f8"
+    CARD = "#ffffff"
+    BORDER = "#d0d7de"
+    TEXT = "#1f2328"
+    MUTED = "#6e7781"
+    GREEN = "#1a7f37"
+    RED = "#cf222e"
+    GRAY = "#8c959f"
+    FONT = "Microsoft YaHei UI"
+
+    root = tk.Tk()
+    root.title("校园网自动重连")
+    root.configure(bg=BG)
+    root.geometry("600x640")
+    root.minsize(560, 590)
+
+    try:
+        cfg = load_config(require_password=False) or {}
+    except Exception:
+        cfg = {}
+
+    state = {"portal": cfg.get("portal_host", DEFAULT_PORTAL), "log_text": None}
+    status_queue = []
+    result_queue = []
+
+    # 标题
+    header = tk.Frame(root, bg=BG)
+    header.pack(fill="x", padx=18, pady=(16, 8))
+    tk.Label(header, text="校园网自动重连", font=(FONT, 16, "bold"), bg=BG, fg=TEXT).pack(side="left")
+    tk.Label(header, text="Dr.COM 门户 · 掉线自动重新认证", font=(FONT, 10), bg=BG, fg=MUTED).pack(
+        side="left", padx=(10, 0), pady=(7, 0)
+    )
+
+    # 状态卡片
+    status = tk.Frame(root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    status.pack(fill="x", padx=18, pady=(4, 10))
+    status_items = {}
+    for idx, (key, title) in enumerate((("monitor", "后台监控"), ("portal", "认证门户"), ("internet", "外网"))):
+        status.columnconfigure(idx, weight=1)
+        box = tk.Frame(status, bg=CARD)
+        box.grid(row=0, column=idx, sticky="nsew", padx=14, pady=10)
+        tk.Label(box, text=title, font=(FONT, 9), bg=CARD, fg=MUTED).pack(anchor="w")
+        val = tk.Label(box, text="● 检测中…", font=(FONT, 12, "bold"), bg=CARD, fg=GRAY)
+        val.pack(anchor="w")
+        status_items[key] = val
+
+    # 表单卡片
+    form = tk.Frame(root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    form.pack(fill="x", padx=18, pady=(0, 10))
+    form.columnconfigure(1, weight=1)
+
+    tk.Label(form, text="校园网账号", font=(FONT, 10), bg=CARD, fg=TEXT).grid(
+        row=0, column=0, sticky="w", padx=(14, 8), pady=(14, 6)
+    )
+    user_var = tk.StringVar(value=cfg.get("username", ""))
+    tk.Entry(form, textvariable=user_var, font=(FONT, 11), relief="solid", bd=1).grid(
+        row=0, column=1, columnspan=2, sticky="ew", padx=(0, 14), pady=(14, 6), ipady=4
+    )
+
+    tk.Label(form, text="校园网密码", font=(FONT, 10), bg=CARD, fg=TEXT).grid(
+        row=1, column=0, sticky="w", padx=(14, 8), pady=6
+    )
+    pw_var = tk.StringVar(value="")
+    pw_entry = tk.Entry(form, textvariable=pw_var, show="●", font=(FONT, 11), relief="solid", bd=1)
+    pw_entry.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=6, ipady=4)
+    show_var = tk.BooleanVar(value=False)
+
+    def toggle_show():
+        pw_entry.configure(show="" if show_var.get() else "●")
+
+    tk.Checkbutton(
+        form, text="显示", variable=show_var, command=toggle_show, font=(FONT, 9), bg=CARD, fg=MUTED,
+        activebackground=CARD, highlightthickness=0, bd=0, cursor="hand2",
+    ).grid(row=1, column=2, sticky="w", padx=(0, 8), pady=6)
+    pw_hint_var = tk.StringVar(value="已保存密码，留空表示不修改" if cfg.get("password") else "填写校园网登录密码")
+    tk.Label(form, textvariable=pw_hint_var, font=(FONT, 9), bg=CARD, fg=MUTED).grid(
+        row=2, column=1, sticky="w", padx=(0, 8), pady=(0, 4)
+    )
+
+    tk.Label(form, text="认证门户", font=(FONT, 10), bg=CARD, fg=TEXT).grid(
+        row=3, column=0, sticky="w", padx=(14, 8), pady=(8, 4)
+    )
+    portal_var = tk.StringVar(
+        value=format_portal(cfg.get("portal_host", DEFAULT_PORTAL), cfg.get("portal_port", EPORTAL_PORT))
+    )
+    tk.Entry(form, textvariable=portal_var, font=(FONT, 11), relief="solid", bd=1).grid(
+        row=3, column=1, sticky="ew", padx=(0, 8), pady=(8, 4), ipady=4
+    )
+    detect_state = {"on": False}
+    detect_queue = []
+
+    def _detect_worker():
+        detect_queue.append(detect_portal())
+
+    def on_autodetect():
+        if detect_state["on"]:
+            return
+        detect_state["on"] = True
+        detect_btn.configure(state="disabled", text="探测中…")
+        threading.Thread(target=_detect_worker, daemon=True).start()
+
+    detect_btn = tk.Button(
+        form, text="自动探测", font=(FONT, 9), bg=CARD, fg="#0969da", activebackground="#eaeef2",
+        relief="solid", bd=1, padx=8, pady=3, cursor="hand2", command=on_autodetect,
+    )
+    detect_btn.grid(row=3, column=2, sticky="w", padx=(0, 10), pady=(8, 4))
+    tk.Label(
+        form, text="一般无需修改；点“自动探测”可自动查找（掉线弹出认证页时最准），也支持填 地址:端口",
+        font=(FONT, 9), bg=CARD, fg=MUTED,
+    ).grid(row=4, column=1, columnspan=2, sticky="w", padx=(0, 10), pady=(0, 12))
+
+    # 按钮
+    btns = tk.Frame(root, bg=BG)
+    btns.pack(fill="x", padx=18, pady=(0, 8))
+
+    def on_save():
+        user = user_var.get().strip()
+        portal_host, portal_port = parse_portal_input(portal_var.get())
+        pw = pw_var.get()
+        if not user:
+            messagebox.showwarning("提示", "请填写校园网账号（登录页里填的学号）", parent=root)
+            return
+        try:
+            old = load_config(require_password=False) or {}
+        except Exception:
+            old = {}
+        if not pw:
+            pw = old.get("password", "")
+        if not pw:
+            messagebox.showwarning("提示", "请填写校园网密码", parent=root)
+            return
+        new_cfg = {
+            "portal_host": portal_host, "portal_port": portal_port, "username": user, "password": pw,
+            "check_interval": old.get("check_interval", DEFAULT_INTERVAL),
+        }
+        save_btn.configure(state="disabled")
+        try:
+            raw_pw = pw.encode("utf-8")
+            if _dpapi(_dpapi(raw_pw, True), False) != raw_pw:
+                raise RuntimeError("DPAPI 加解密自检失败")
+            save_config(new_cfg)
+        except Exception as e:
+            save_btn.configure(state="normal")
+            messagebox.showerror("保存失败", "保存配置失败：%s" % e, parent=root)
+            return
+        save_btn.configure(state="normal")
+        pw_var.set("")
+        pw_hint_var.set("已保存密码，留空表示不修改")
+        if watcher_running():
+            messagebox.showinfo("已保存", "账号密码已加密保存。\n后台监控会自动加载新配置，无需重启。", parent=root)
+        elif start_watcher():
+            messagebox.showinfo("已保存", "账号密码已加密保存，后台监控已启动。", parent=root)
+        else:
+            messagebox.showwarning(
+                "已保存", "账号密码已加密保存，但后台监控启动失败。\n请查看日志或重新打开本页面。", parent=root
+            )
+        auto_var.set(autostart_enabled())
+
+    save_btn = tk.Button(
+        btns, text="保存并启动监控", font=(FONT, 10, "bold"), bg="#0969da", fg="white",
+        activebackground="#0550ae", activeforeground="white", relief="flat", bd=0,
+        padx=18, pady=8, cursor="hand2", command=on_save,
+    )
+    save_btn.pack(side="left")
+
+    def _check_worker():
+        portal = state["portal"] or DEFAULT_PORTAL
+        result_queue.append((portal_status(portal), internet_ok()))
+
+    def on_check():
+        threading.Thread(target=_check_worker, daemon=True).start()
+
+    tk.Button(
+        btns, text="立即检测", font=(FONT, 10), bg=CARD, fg=TEXT, activebackground="#eaeef2",
+        relief="solid", bd=1, padx=14, pady=7, cursor="hand2", command=on_check,
+    ).pack(side="left", padx=(10, 0))
+
+    def on_open_log():
+        if os.path.exists(LOG_PATH):
+            try:
+                os.startfile(LOG_PATH)
+                return
+            except Exception as e:
+                messagebox.showerror("打开失败", str(e), parent=root)
+        else:
+            messagebox.showinfo("提示", "还没有日志文件，后台监控启动后才会生成。", parent=root)
+
+    tk.Button(
+        btns, text="打开日志", font=(FONT, 10), bg=CARD, fg=TEXT, activebackground="#eaeef2",
+        relief="solid", bd=1, padx=14, pady=7, cursor="hand2", command=on_open_log,
+    ).pack(side="left", padx=(10, 0))
+
+    # 开机自启
+    auto_var = tk.BooleanVar(value=autostart_enabled())
+
+    def on_toggle_autostart():
+        try:
+            if auto_var.get():
+                create_startup_shortcut()
+            else:
+                p = startup_lnk_path()
+                if os.path.exists(p):
+                    os.remove(p)
+        except Exception as e:
+            auto_var.set(autostart_enabled())
+            messagebox.showerror("设置失败", "修改开机自启失败：%s" % e, parent=root)
+
+    tk.Checkbutton(
+        root, text="登录 Windows 时自动在后台启动监控（开机自启）", variable=auto_var,
+        command=on_toggle_autostart, font=(FONT, 10), bg=BG, fg=TEXT, activebackground=BG,
+        highlightthickness=0, cursor="hand2",
+    ).pack(anchor="w", padx=18, pady=(0, 8))
+
+    # 日志
+    tk.Label(root, text="最近日志", font=(FONT, 9), bg=BG, fg=MUTED).pack(anchor="w", padx=18)
+    log_frame = tk.Frame(root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    log_frame.pack(fill="both", expand=True, padx=18, pady=(2, 6))
+    log_text = tk.Text(
+        log_frame, height=9, font=("Consolas", 9), bg=CARD, fg=TEXT, relief="flat", wrap="none", state="disabled",
+    )
+    scroll = tk.Scrollbar(log_frame, command=log_text.yview)
+    log_text.configure(yscrollcommand=scroll.set)
+    scroll.pack(side="right", fill="y")
+    log_text.pack(side="left", fill="both", expand=True)
+
+    tk.Label(
+        root,
+        text="账号密码只保存在本机（DPAPI 加密）。分享给同学：发送安装目录里的"
+             "「校园网自动重连-分享包.zip」，里面不含你的账号信息。",
+        font=(FONT, 8), bg=BG, fg=MUTED, wraplength=560, justify="left",
+    ).pack(anchor="w", padx=18, pady=(0, 10))
+
+    def update_status(st, net, running):
+        status_items["monitor"].configure(
+            text="● 运行中" if running else "● 未运行", fg=GREEN if running else RED
+        )
+        if st == 1:
+            status_items["portal"].configure(text="● 在线", fg=GREEN)
+        elif st == 0:
+            status_items["portal"].configure(text="● 未登录", fg=RED)
+        else:
+            status_items["portal"].configure(text="● 不可达", fg=GRAY)
+        status_items["internet"].configure(text="● 正常" if net else "● 不通", fg=GREEN if net else RED)
+
+    def status_worker():
+        while True:
+            try:
+                portal = state["portal"]
+                st = portal_status(portal)
+                net = internet_ok()
+                status_queue.append((st, net, watcher_running()))
+            except Exception:
+                pass
+            time.sleep(4)
+
+    def refresh_log():
+        try:
+            with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+                text = "".join(f.readlines()[-60:]).rstrip() or "（暂无日志）"
+        except OSError:
+            text = "（暂无日志）"
+        if text != state["log_text"]:
+            state["log_text"] = text
+            log_text.configure(state="normal")
+            log_text.delete("1.0", "end")
+            log_text.insert("1.0", text)
+            log_text.see("end")
+            log_text.configure(state="disabled")
+
+    def poll():
+        state["portal"] = parse_portal_input(portal_var.get())[0]
+        while status_queue:
+            update_status(*status_queue.pop(0))
+        while detect_queue:
+            host, port, detail = detect_queue.pop(0)
+            detect_state["on"] = False
+            detect_btn.configure(state="normal", text="自动探测")
+            if host:
+                portal_var.set(format_portal(host, port))
+                state["portal"] = host
+                messagebox.showinfo(
+                    "自动探测",
+                    "已探测到认证门户：%s\n来源：%s\n\n确认无误后点“保存并启动监控”。" % (format_portal(host, port), detail),
+                    parent=root,
+                )
+            else:
+                messagebox.showinfo("自动探测", detail, parent=root)
+        while result_queue:
+            st, net = result_queue.pop(0)
+            running = watcher_running()
+            update_status(st, net, running)
+            mapping = {1: "在线", 0: "未登录/已掉线", None: "不可达"}
+            messagebox.showinfo(
+                "检测结果",
+                "后台监控：%s\n认证门户：%s\n外网连通：%s" % (
+                    "运行中" if running else "未运行", mapping[st], "正常" if net else "不通"
+                ),
+                parent=root,
+            )
+        refresh_log()
+        root.after(500, poll)
+
+    root.after(100, poll)
+    root.after(200, lambda: threading.Thread(target=status_worker, daemon=True).start())
+    root.mainloop()
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(description="Dr.COM 校园网自动重连/保活工具")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("gui", help="打开图形配置页面").set_defaults(func=cmd_gui)
+
+    sp = sub.add_parser("setup", help="命令行交互式填写账号密码并加密保存")
+    sp.add_argument("--username", help="账号（不填则交互输入）")
+    sp.add_argument("--portal", help="门户地址（host 或 host:端口），默认 10.1.1.1")
+    sp.set_defaults(func=cmd_setup)
+
+    sub.add_parser("detect", help="自动探测认证门户地址").set_defaults(func=cmd_detect)
+    sub.add_parser("status", help="查看当前认证、外网与监控状态").set_defaults(func=cmd_status)
+    sub.add_parser("login", help="立即手动执行一次登录").set_defaults(func=cmd_login)
+
+    wp = sub.add_parser("watch", help="后台监控，掉线自动登录")
+    wp.add_argument("--once", action="store_true", help="只执行一轮检查后退出")
+    wp.add_argument("--interval", type=int, help="检查间隔秒数（默认 5）")
+    wp.set_defaults(func=cmd_watch)
+
+    ip = sub.add_parser("install", help="安装到用户目录并创建桌面/开机自启快捷方式")
+    ip.add_argument("--no-gui", action="store_true", help="安装后不打开图形页面")
+    ip.set_defaults(func=cmd_install)
+
+    args = p.parse_args()
+    sys.exit(args.func(args))
+
+
+if __name__ == "__main__":
+    main()
