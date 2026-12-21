@@ -1,6 +1,6 @@
 # 校园网自动重连（campus-net-keeper）
 
-[![license](https://img.shields.io/github/license/1577406695-debug/campus-net-keeper)](LICENSE)
+[![license](https://img.shields.io/github/license/bisy-bug/campus-net-keeper)](LICENSE)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
 ![python](https://img.shields.io/badge/python-3.8%2B-3776AB)
 
