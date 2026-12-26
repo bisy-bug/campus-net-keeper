@@ -124,6 +124,7 @@ def load_config(require_password=True):
         "portal_host": raw.get("portal_host") or DEFAULT_PORTAL,
         "portal_port": _safe_port(raw.get("portal_port"), EPORTAL_PORT),
         "username": raw.get("username", ""),
+        "isp_suffix": (raw.get("isp_suffix") or "").strip(),
         "check_interval": max(2, int(raw.get("check_interval", DEFAULT_INTERVAL))),
         "password": "",
     }
@@ -144,6 +145,7 @@ def save_config(cfg):
         "portal_host": cfg["portal_host"],
         "portal_port": _safe_port(cfg.get("portal_port"), EPORTAL_PORT),
         "username": cfg["username"],
+        "isp_suffix": (cfg.get("isp_suffix") or "").strip(),
         "password_dpapi": base64.b64encode(_dpapi(cfg["password"].encode("utf-8"), True)).decode("ascii"),
         "check_interval": cfg.get("check_interval", DEFAULT_INTERVAL),
     }
@@ -1160,17 +1162,55 @@ def login_user_account(username):
     return ",0," + username
 
 
-def do_login(cfg):
+def login_account(cfg):
+    """登录账号 = 账号 + 运营商后缀（如 学号@unicomn）；账号已含 @ 时不再追加。"""
+    user = (cfg.get("username") or "").strip()
+    suffix = (cfg.get("isp_suffix") or "").strip()
+    if not suffix or suffix == "-1" or "@" in user:
+        return user
+    if not suffix.startswith("@"):
+        suffix = "@" + suffix
+    return user + suffix
+
+
+def _login_msg(data):
+    parts = []
+    for key in ("msga", "msg", "message"):
+        v = data.get(key)
+        if isinstance(v, str) and v.strip() and v.strip() not in parts:
+            parts.append(v.strip())
+    return "；".join(parts)
+
+
+def _legacy_login_url(portal, account, password):
+    """门户登录页实际使用的 Dr.COM 接口：GET http://<门户>/drcom/login?...（JSONP）。"""
+    params = [
+        ("callback", "dr1003"),
+        ("DDDDD", account),
+        ("upass", password),
+        ("0MKKey", "123456"),
+        ("R1", "0"),
+        ("R2", ""),
+        ("R3", "0"),
+        ("R6", "0"),
+        ("para", "00"),
+        ("v6ip", ""),
+        ("terminal_type", "1"),
+        ("lang", "zh-cn"),
+        ("jsVersion", JS_VERSION),
+        ("v", str(random.randint(500, 10499))),
+        ("lang", "zh"),
+    ]
+    return "http://%s/drcom/login?%s" % (portal, urllib.parse.urlencode(params))
+
+
+def _eportal_login_url(cfg, account, ip):
     portal = cfg["portal_host"]
     port = _safe_port(cfg.get("portal_port"), EPORTAL_PORT)
-    ip = local_ip(portal)
-    if not ip:
-        log.warning("未获取到本机 IP（网卡可能未连接），跳过本次登录")
-        return False, "无本机 IP"
     params = [
         ("callback", "dr1003"),
         ("login_method", "1"),
-        ("user_account", login_user_account(cfg["username"])),
+        ("user_account", login_user_account(account)),
         ("user_password", cfg["password"]),
         ("wlan_user_ip", ip),
         ("wlan_user_ipv6", ""),
@@ -1183,21 +1223,54 @@ def do_login(cfg):
         ("v", str(random.randint(500, 10499))),
         ("lang", "zh"),
     ]
-    url = "http://%s:%d/eportal/portal/login?%s" % (portal, port, urllib.parse.urlencode(params))
-    log.info("尝试自动登录（账号 %s）", cfg["username"])
+    return "http://%s:%d/eportal/portal/login?%s" % (portal, port, urllib.parse.urlencode(params))
+
+
+def do_login(cfg):
+    portal = cfg["portal_host"]
+    ip = local_ip(portal)
+    if not ip:
+        log.warning("未获取到本机 IP（网卡可能未连接），跳过本次登录")
+        return False, "无本机 IP"
+    account = login_account(cfg)
+    log.info("尝试自动登录（账号 %s）", account)
+
+    # 1) 优先走门户登录页实际调用的 /drcom/login（账号需带运营商后缀，如 @unicomn）
     try:
-        _, body = http_get(url, 10.0)
+        status, body = http_get(_legacy_login_url(portal, account, cfg["password"]), 10.0)
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 405):
+            status, body = e.code, b""
+        else:
+            log.warning("登录请求发送失败：%s", e)
+            return False, "请求失败: %s" % e
     except Exception as e:
         log.warning("登录请求发送失败：%s", e)
+        return False, "请求失败: %s" % e
+    data = parse_jsonp(body.decode("utf-8", "replace")) if status == 200 else None
+    if isinstance(data, dict):
+        result = data.get("result")
+        msg = _login_msg(data)
+        if result in (1, "1", "ok"):
+            log.info("登录接口返回成功：%s", msg or "OK")
+            return True, msg
+        log.warning("登录接口返回失败：result=%r msg=%r msga=%r", result, data.get("msg"), data.get("msga"))
+        return False, msg or ("result=%s" % result)
+
+    # 2) 门户没有老接口时回退到新版 eportal JSONP 接口
+    try:
+        _, body = http_get(_eportal_login_url(cfg, account, ip), 10.0)
+    except Exception as e:
+        log.warning("登录请求发送失败（eportal）：%s", e)
         return False, "请求失败: %s" % e
     data = parse_jsonp(body.decode("utf-8", "replace"))
     if not isinstance(data, dict):
         log.warning("登录响应无法解析：%r", body[:200])
         return False, "响应无法解析"
     result = data.get("result")
-    msg = str(data.get("msg") or data.get("message") or "")
+    msg = _login_msg(data)
     if result in (1, "1", "ok"):
-        log.info("登录接口返回成功：%s", msg or "OK")
+        log.info("登录接口返回成功（eportal）：%s", msg or "OK")
         return True, msg
     log.warning("登录接口返回失败：result=%r ret_code=%r msg=%s", result, data.get("ret_code"), msg)
     return False, msg or ("result=%s" % result)
@@ -1292,7 +1365,7 @@ def watch_loop(cfg, interval, once=False, reload_interval=True):
                         elif fail_count >= 3:
                             log.error(
                                 "自动登录连续失败 %d 次（%s）；%d 秒后再试。"
-                                "请检查密码是否已修改、账号是否被锁定，或账号在其他设备登录超限",
+                                "请检查密码是否已修改、运营商后缀是否选对、账号是否被锁定，或账号在其他设备登录超限",
                                 fail_count, msg, delay,
                             )
                         else:
@@ -1316,6 +1389,14 @@ def cmd_setup(args):
             print("未填写账号，已取消。")
             return 1
         pw = getpass.getpass("校园网密码（输入时不显示，回车确认）: ")
+        cur_suffix = cfg.get("isp_suffix", "")
+        if args.suffix is not None:
+            suffix = args.suffix.strip()
+        else:
+            suffix = input(
+                "运营商后缀（中国联通 @unicomn / 中国电信 @telecomn / 中国移动 @cmccn，校园网直接回车）%s: "
+                % (" [%s]" % cur_suffix if cur_suffix else "")
+            ).strip() or cur_suffix
     except (EOFError, KeyboardInterrupt):
         print("\n已取消。")
         return 1
@@ -1324,6 +1405,7 @@ def cmd_setup(args):
         return 1
     cfg["username"] = user
     cfg["password"] = pw
+    cfg["isp_suffix"] = suffix
     if args.portal:
         cfg["portal_host"], cfg["portal_port"] = parse_portal_input(args.portal)
     else:
@@ -1361,6 +1443,7 @@ def cmd_status(args):
     print("外网连通性：%s" % ("正常" if net else "不通"))
     print("后台监控：%s" % ("运行中" if watcher_running() else "未运行"))
     print("已保存账号：%s" % (cfg["username"] or "（未填写）"))
+    print("运营商后缀：%s" % (cfg.get("isp_suffix") or "（无）"))
     print("已保存密码：%s" % ("已保存且可解密" if cfg["password"] else "未保存"))
     return 0 if net else 2
 
@@ -1469,8 +1552,8 @@ def cmd_gui(args):
     root = tk.Tk()
     root.title("校园网自动重连")
     root.configure(bg=BG)
-    root.geometry("600x640")
-    root.minsize(560, 590)
+    root.geometry("600x720")
+    root.minsize(560, 670)
 
     try:
         cfg = load_config(require_password=False) or {}
@@ -1535,14 +1618,26 @@ def cmd_gui(args):
         row=2, column=1, sticky="w", padx=(0, 8), pady=(0, 4)
     )
 
-    tk.Label(form, text="认证门户", font=(FONT, 10), bg=CARD, fg=TEXT).grid(
+    tk.Label(form, text="运营商后缀", font=(FONT, 10), bg=CARD, fg=TEXT).grid(
         row=3, column=0, sticky="w", padx=(14, 8), pady=(8, 4)
+    )
+    isp_var = tk.StringVar(value=cfg.get("isp_suffix", ""))
+    tk.Entry(form, textvariable=isp_var, font=(FONT, 11), relief="solid", bd=1).grid(
+        row=3, column=1, columnspan=2, sticky="ew", padx=(0, 14), pady=(8, 4), ipady=4
+    )
+    tk.Label(
+        form, text="按登录页「运营商」下拉框填写：中国联通 @unicomn、中国电信 @telecomn、中国移动 @cmccn；校园网留空",
+        font=(FONT, 9), bg=CARD, fg=MUTED,
+    ).grid(row=4, column=1, columnspan=2, sticky="w", padx=(0, 10), pady=(0, 4))
+
+    tk.Label(form, text="认证门户", font=(FONT, 10), bg=CARD, fg=TEXT).grid(
+        row=5, column=0, sticky="w", padx=(14, 8), pady=(8, 4)
     )
     portal_var = tk.StringVar(
         value=format_portal(cfg.get("portal_host", DEFAULT_PORTAL), cfg.get("portal_port", EPORTAL_PORT))
     )
     tk.Entry(form, textvariable=portal_var, font=(FONT, 11), relief="solid", bd=1).grid(
-        row=3, column=1, sticky="ew", padx=(0, 8), pady=(8, 4), ipady=4
+        row=5, column=1, sticky="ew", padx=(0, 8), pady=(8, 4), ipady=4
     )
     detect_state = {"on": False}
     detect_queue = []
@@ -1561,11 +1656,11 @@ def cmd_gui(args):
         form, text="自动探测", font=(FONT, 9), bg=CARD, fg="#0969da", activebackground="#eaeef2",
         relief="solid", bd=1, padx=8, pady=3, cursor="hand2", command=on_autodetect,
     )
-    detect_btn.grid(row=3, column=2, sticky="w", padx=(0, 10), pady=(8, 4))
+    detect_btn.grid(row=5, column=2, sticky="w", padx=(0, 10), pady=(8, 4))
     tk.Label(
         form, text="一般无需修改；点“自动探测”可自动查找（掉线弹出认证页时最准），也支持填 地址:端口",
         font=(FONT, 9), bg=CARD, fg=MUTED,
-    ).grid(row=4, column=1, columnspan=2, sticky="w", padx=(0, 10), pady=(0, 12))
+    ).grid(row=6, column=1, columnspan=2, sticky="w", padx=(0, 10), pady=(0, 12))
 
     # 按钮
     btns = tk.Frame(root, bg=BG)
@@ -1573,6 +1668,7 @@ def cmd_gui(args):
 
     def on_save():
         user = user_var.get().strip()
+        isp_suffix = isp_var.get().strip()
         portal_host, portal_port = parse_portal_input(portal_var.get())
         pw = pw_var.get()
         if not user:
@@ -1588,7 +1684,8 @@ def cmd_gui(args):
             messagebox.showwarning("提示", "请填写校园网密码", parent=root)
             return
         new_cfg = {
-            "portal_host": portal_host, "portal_port": portal_port, "username": user, "password": pw,
+            "portal_host": portal_host, "portal_port": portal_port, "username": user,
+            "isp_suffix": isp_suffix, "password": pw,
             "check_interval": old.get("check_interval", DEFAULT_INTERVAL),
         }
         save_btn.configure(state="disabled")
@@ -1772,6 +1869,7 @@ def main():
 
     sp = sub.add_parser("setup", help="命令行交互式填写账号密码并加密保存")
     sp.add_argument("--username", help="账号（不填则交互输入）")
+    sp.add_argument("--suffix", help="运营商后缀，如 @unicomn（校园网留空）")
     sp.add_argument("--portal", help="门户地址（host 或 host:端口），默认 10.1.1.1")
     sp.set_defaults(func=cmd_setup)
 
